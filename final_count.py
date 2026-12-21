@@ -1,3 +1,7 @@
+import os
+import sys
+import time
+
 import cv2
 import mediapipe as mp
 import pygame
@@ -20,16 +24,53 @@ def is_finger_down(landmarks, finger_tip, finger_mcp):
     """Check if a finger is down based on the position of the tip and MCP."""
     return landmarks[finger_tip].y > landmarks[finger_mcp].y
 
-cap = cv2.VideoCapture(0)
+def open_camera():
+    """Open the first camera that really delivers frames.
+
+    On macOS the index order differs from Windows (e.g. an iPhone Continuity Camera can be
+    index 0 and return no frames), so try each index with the native backend. Set the
+    CAMERA_INDEX environment variable to force one.
+    """
+    backend = cv2.CAP_AVFOUNDATION if sys.platform == "darwin" else cv2.CAP_ANY
+    forced = os.environ.get("CAMERA_INDEX")
+    indices = [int(forced)] if forced is not None else range(MAX_CAMERAS)
+    for index in indices:
+        cap = cv2.VideoCapture(index, backend)
+        if not cap.isOpened():
+            continue
+        # The camera returns empty frames while it warms up; an unusable one can block ~1 s per
+        # read, so give each camera a time budget rather than a number of reads
+        deadline = time.monotonic() + WARMUP_SECONDS
+        while time.monotonic() < deadline:
+            ret, frame = cap.read()
+            # Some cameras (e.g. an idle Continuity Camera) deliver all-black frames: skip them
+            if ret and frame.mean() > MIN_BRIGHTNESS:
+                print(f"Using camera {index}")
+                return cap
+            time.sleep(0.05)
+        cap.release()
+    sys.exit("No camera delivered frames. Check camera permissions or set CAMERA_INDEX.")
+
+MAX_CAMERAS = 3
+WARMUP_SECONDS = 3
+MIN_BRIGHTNESS = 5  # mean pixel value (0-255) below which a frame counts as black
+cap = open_camera()
+MAX_FAILED_READS = 100  # consecutive empty frames allowed (~a few seconds) before closing
 
 with mp_hands.Hands(min_detection_confidence=0.5, min_tracking_confidence=0.5, 
                     max_num_hands=2) as hands:
     finger_states = [False] * 6  # Track states for 6 fingers
+    failed_reads = 0
     while cap.isOpened():
         ret, frame = cap.read()
         if not ret:
-            break
-        
+            # The camera returns empty frames while it warms up: retry before giving up
+            failed_reads += 1
+            if failed_reads > MAX_FAILED_READS:
+                break
+            continue
+        failed_reads = 0
+
         frame = cv2.flip(frame, 1)
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         results = hands.process(rgb_frame)

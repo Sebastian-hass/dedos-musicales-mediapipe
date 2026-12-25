@@ -33,6 +33,8 @@ def open_camera():
     """
     backend = cv2.CAP_AVFOUNDATION if sys.platform == "darwin" else cv2.CAP_ANY
     forced = os.environ.get("CAMERA_INDEX")
+    if forced is not None and not forced.strip().isdigit():
+        sys.exit(f"CAMERA_INDEX must be a camera number, got {forced!r}")
     indices = [int(forced)] if forced is not None else range(MAX_CAMERAS)
     for index in indices:
         cap = cv2.VideoCapture(index, backend)
@@ -43,8 +45,9 @@ def open_camera():
         deadline = time.monotonic() + WARMUP_SECONDS
         while time.monotonic() < deadline:
             ret, frame = cap.read()
-            # Some cameras (e.g. an idle Continuity Camera) deliver all-black frames: skip them
-            if ret and frame.mean() > MIN_BRIGHTNESS:
+            # Some cameras (e.g. an idle Continuity Camera) deliver all-black frames: skip them,
+            # unless the user chose this camera with CAMERA_INDEX (it may just be a dark room)
+            if ret and (forced is not None or frame.mean() > MIN_BRIGHTNESS):
                 print(f"Using camera {index}")
                 return cap
             time.sleep(0.05)
@@ -55,21 +58,25 @@ MAX_CAMERAS = 3
 WARMUP_SECONDS = 3
 MIN_BRIGHTNESS = 5  # mean pixel value (0-255) below which a frame counts as black
 cap = open_camera()
-MAX_FAILED_READS = 100  # consecutive empty frames allowed (~a few seconds) before closing
+# Seconds without a frame before closing. A time budget, not a count of reads, because an
+# unusable camera can block ~1 s per read on macOS
+MAX_NO_FRAME_SECONDS = 5
 
 with mp_hands.Hands(min_detection_confidence=0.5, min_tracking_confidence=0.5, 
                     max_num_hands=2) as hands:
     finger_states = [False] * 6  # Track states for 6 fingers
-    failed_reads = 0
+    last_frame = time.monotonic()
     while cap.isOpened():
         ret, frame = cap.read()
         if not ret:
-            # The camera returns empty frames while it warms up: retry before giving up
-            failed_reads += 1
-            if failed_reads > MAX_FAILED_READS:
+            # The camera can return empty frames for a moment: retry before giving up,
+            # and keep handling the window so 'q' still closes it
+            if time.monotonic() - last_frame > MAX_NO_FRAME_SECONDS:
+                break
+            if cv2.waitKey(1) & 0xFF == ord('q'):
                 break
             continue
-        failed_reads = 0
+        last_frame = time.monotonic()
 
         frame = cv2.flip(frame, 1)
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
